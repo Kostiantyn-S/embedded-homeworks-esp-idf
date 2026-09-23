@@ -1,199 +1,157 @@
+//main.c ESP32S3
+
 #include <stdio.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
-#include "esp_timer.h"
-#include "driver/pulse_cnt.h"
-#include <esp_err.h>
-#include <driver/ledc.h>
-#include <esp_log.h>
+#include <string.h>
+#include <stdbool.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/uart.h"
+#include "driver/gpio.h"
+#include "esp_log.h"
 
-#include "config.h"
+uart_port_t LINK_UART = UART_NUM_1;
+int LINK_TX_PIN = 17;
+gpio_num_t LINK_RX_PIN = GPIO_NUM_18;
+int LINK_BAUD = 9600;
+int RX_BUF_SIZE = 256;
 
-static const char *TAG = "ENCODER";
-static pcnt_unit_handle_t pcnt_unit = NULL;
+gpio_num_t BTN_PIN = GPIO_NUM_0;
+int ACK_TIMEOUT_MS = 200;
+int MAX_RETRIES = 3;
 
-static float current_servo_angle = 90.0f;
-static bool low_mode = false;
-static int last_detent_count = 0;
+static const char *TAG = "LINK";
 
-static bool prev_sw_state = true;
-static int64_t press_start_time = 0;
-static bool long_press_handled = false;
+gpio_num_t ESP_LED_PIN = GPIO_NUM_4;
+static bool esp_led_on = false;
 
-static void encoder_init(void) {
-    pcnt_unit_config_t unit_config = {};
-    unit_config.high_limit  = PCNT_HIGH_LIMIT;
-    unit_config.low_limit   = PCNT_LOW_LIMIT;
-    unit_config.flags.accum_count = true;
-    ESP_ERROR_CHECK(pcnt_new_unit(&unit_config, &pcnt_unit));
+static char rx_line[32];
+static size_t rx_line_len = 0;
 
-    pcnt_glitch_filter_config_t glitch_filter_config = {};
-    glitch_filter_config.max_glitch_ns = 1000;
-    ESP_ERROR_CHECK(pcnt_unit_set_glitch_filter(pcnt_unit, &glitch_filter_config));
-
-    pcnt_chan_config_t channel_a_config = {};
-    channel_a_config.edge_gpio_num  = ENCODER_GPIO_A;
-    channel_a_config.level_gpio_num = ENCODER_GPIO_B;
-    pcnt_channel_handle_t channel_a = NULL;
-    ESP_ERROR_CHECK(pcnt_new_channel(pcnt_unit, &channel_a_config, &channel_a));
-    ESP_ERROR_CHECK(pcnt_channel_set_edge_action(channel_a, PCNT_CHANNEL_EDGE_ACTION_DECREASE, PCNT_CHANNEL_EDGE_ACTION_INCREASE));
-    ESP_ERROR_CHECK(pcnt_channel_set_level_action(channel_a, PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE));
-
-    pcnt_chan_config_t channel_b_config = {};
-    channel_b_config.edge_gpio_num  = ENCODER_GPIO_B;
-    channel_b_config.level_gpio_num = ENCODER_GPIO_A;
-    pcnt_channel_handle_t channel_b = NULL;
-    ESP_ERROR_CHECK(pcnt_new_channel(pcnt_unit, &channel_b_config, &channel_b));
-    ESP_ERROR_CHECK(pcnt_channel_set_edge_action(channel_b, PCNT_CHANNEL_EDGE_ACTION_INCREASE, PCNT_CHANNEL_EDGE_ACTION_DECREASE));
-    ESP_ERROR_CHECK(pcnt_channel_set_level_action(channel_b, PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE));
-
-    ESP_ERROR_CHECK(pcnt_unit_add_watch_point(pcnt_unit, PCNT_HIGH_LIMIT));
-    ESP_ERROR_CHECK(pcnt_unit_add_watch_point(pcnt_unit, PCNT_LOW_LIMIT));
-    ESP_ERROR_CHECK(pcnt_unit_enable(pcnt_unit));
-    ESP_ERROR_CHECK(pcnt_unit_clear_count(pcnt_unit));
-    ESP_ERROR_CHECK(pcnt_unit_start(pcnt_unit));
-
-    gpio_config_t sw_config = {};
-    sw_config.pin_bit_mask = (1ULL << ENCODER_GPIO_SW);
-    sw_config.mode         = GPIO_MODE_INPUT;
-    sw_config.pull_up_en   = GPIO_PULLUP_ENABLE;
-    sw_config.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    sw_config.intr_type    = GPIO_INTR_DISABLE;
-    ESP_ERROR_CHECK(gpio_config(&sw_config));
-
-    ESP_LOGI(TAG, "PCNT X4 готовий. A=%d B=%d SW=%d, %d кроків на оберт", ENCODER_GPIO_A, ENCODER_GPIO_B, ENCODER_GPIO_SW, STEPS_PER_REV);
-}
-
-static void servo_init(void) {
-    ledc_timer_config_t timer_config = {};
-    timer_config.speed_mode = LEDC_MODE;
-    timer_config.timer_num = LEDC_TIMER;
-    timer_config.duty_resolution = LEDC_DUTY_RES;
-    timer_config.freq_hz = 50;
-    timer_config.clk_cfg = LEDC_AUTO_CLK;
-    ESP_ERROR_CHECK(ledc_timer_config(&timer_config));
-
-    ledc_channel_config_t c = {};
-    c.gpio_num = SERVO_GPIO;
-    c.speed_mode = LEDC_MODE;
-    c.channel = LEDC_CHANNEL;
-    c.timer_sel = LEDC_TIMER;
-    c.duty = 0;
-    c.hpoint = 0;
-    ESP_ERROR_CHECK(ledc_channel_config(&c));
-}
-
-static void buzzer_init(void) {
-    ledc_timer_config_t t = {};
-    t.speed_mode = LEDC_MODE;
-    t.duty_resolution = LEDC_DUTY_RES;
-    t.timer_num = BUZZER_LEDC_TIMER;
-    t.freq_hz = 2700;
-    t.clk_cfg = LEDC_AUTO_CLK;
-    ESP_ERROR_CHECK(ledc_timer_config(&t));
-
-    ledc_channel_config_t c = {};
-    c.gpio_num = BUZZER_GPIO;
-    c.speed_mode = LEDC_MODE;
-    c.channel = BUZZER_LEDC_CHANNEL;
-    c.timer_sel = BUZZER_LEDC_TIMER;
-    c.duty = 0;
-    c.hpoint = 0;
-    ESP_ERROR_CHECK(ledc_channel_config(&c));
-}
-
-static void tone_on(void) {
-    ledc_set_freq(LEDC_MODE, BUZZER_LEDC_TIMER, 3000);
-    ledc_set_duty(LEDC_MODE, BUZZER_LEDC_CHANNEL, 512);
-    ledc_update_duty(LEDC_MODE, BUZZER_LEDC_CHANNEL);
-}
-
-static void tone_off(void) {
-    ledc_set_duty(LEDC_MODE, BUZZER_LEDC_CHANNEL, 0);
-    ledc_update_duty(LEDC_MODE, BUZZER_LEDC_CHANNEL);
-}
-
-static uint32_t angle_to_us(float servo_angle) {
-    return SERVO_MIN_US + (uint32_t)((servo_angle / SERVO_MAX_DEGREES) * (SERVO_MAX_US - SERVO_MIN_US));
-}
-
-static void servo_set_us(uint32_t us) {
-    if (us > SERVO_MAX_US) us = SERVO_MAX_US;
-    if (us < SERVO_MIN_US) us = SERVO_MIN_US;
-
-    uint32_t duty = (uint32_t)(((uint64_t)us * SERVO_MAX_DUTY) / SERVO_PERIOD_US);
-    ESP_ERROR_CHECK(ledc_set_duty(LEDC_MODE, LEDC_CHANNEL, duty));
-    ESP_ERROR_CHECK(ledc_update_duty(LEDC_MODE, LEDC_CHANNEL));
-}
-
-static void beep_limit_reached(void) {
-    tone_on();
-    vTaskDelay(pdMS_TO_TICKS(40));
-    tone_off();
-}
-
-static void handle_encoder(void) {
-    int count = 0;
-    ESP_ERROR_CHECK(pcnt_unit_get_count(pcnt_unit, &count));
-
-    int current_detent = count / PULSES_PER_DETENT;
-    int delta_detents = current_detent - last_detent_count;
-    last_detent_count = current_detent;
-
-    if (delta_detents == 0) return;
-
-    float step = low_mode ? STEP_DEGREES_LOW : STEP_DEGREES;
-    float requested_angle = current_servo_angle + (delta_detents * step);
-
-    if (requested_angle > SERVO_MAX_DEGREES) {
-        current_servo_angle = SERVO_MAX_DEGREES;
-        beep_limit_reached();
-    } else if (requested_angle < 0.0f) {
-        current_servo_angle = 0.0f;
-        beep_limit_reached();
-    } else {
-        current_servo_angle = requested_angle;
+static void handle_incoming_command(const char *cmd)
+{
+    if (strcmp(cmd, "ESP_ON") == 0) {
+        esp_led_on = true;
+        gpio_set_level(ESP_LED_PIN, 1);
+        char ack[] = "ACK ESP_ON\n";
+        uart_write_bytes(LINK_UART, ack, strlen(ack));
+        ESP_LOGI(TAG, "RX <- ESP_ON, LED увімкнено");
+    } else if (strcmp(cmd, "ESP_OFF") == 0) {
+        esp_led_on = false;
+        gpio_set_level(ESP_LED_PIN, 0);
+        char ack[] = "ACK ESP_OFF\n";
+        uart_write_bytes(LINK_UART, ack, strlen(ack));
+        ESP_LOGI(TAG, "RX <- ESP_OFF, LED вимкнено");
     }
-
-    uint32_t us = angle_to_us(current_servo_angle);
-    servo_set_us(us);
-    ESP_LOGI("SERVO", "angle: %.1f deg (крок: %.1f, low mode: %d)", current_servo_angle, step, low_mode);
 }
 
-static void handle_button(void) {
-    int sw = gpio_get_level(ENCODER_GPIO_SW);
-    bool pressed = (sw == 0);
-    int64_t now = esp_timer_get_time() / 1000;
-
-    if (pressed && prev_sw_state) {
-        press_start_time = now;
-        long_press_handled = false;
+static void poll_incoming(void)
+{
+    uint8_t c;
+    while (uart_read_bytes(LINK_UART, &c, 1, 0) == 1) {
+        if (c == '\r') continue;
+        if (c == '\n') {
+            rx_line[rx_line_len] = '\0';
+            handle_incoming_command(rx_line);
+            rx_line_len = 0;
+        } else if (rx_line_len < sizeof(rx_line) - 1) {
+            rx_line[rx_line_len++] = (char)c;
+        } else {
+            rx_line_len = 0;
+        }
     }
-
-    if (pressed && !long_press_handled && (now - press_start_time >= LONG_PRESS_MS)) {
-        current_servo_angle = 90.0f;
-        servo_set_us(angle_to_us(current_servo_angle));
-        ESP_LOGI(TAG, "Servo angle - 90");
-        long_press_handled = true;
-    }
-
-    if (!pressed && !prev_sw_state && !long_press_handled) {
-        low_mode = !low_mode;
-        ESP_LOGI(TAG, "Кнопка: low_mode = %d (крок тепер %.1f)", low_mode, low_mode ? STEP_DEGREES_LOW : STEP_DEGREES);
-    }
-
-    prev_sw_state = !pressed;
 }
 
-extern "C" void app_main(void) {
-    encoder_init();
-    servo_init();
-    buzzer_init();
-    servo_set_us(angle_to_us(current_servo_angle));
+static void link_init(void)
+{
+    uart_config_t cfg = {};
+    cfg.baud_rate  = LINK_BAUD;
+    cfg.data_bits  = UART_DATA_8_BITS;
+    cfg.parity     = UART_PARITY_DISABLE;
+    cfg.stop_bits  = UART_STOP_BITS_1;
+    cfg.flow_ctrl  = UART_HW_FLOWCTRL_DISABLE;
+    cfg.source_clk = UART_SCLK_DEFAULT;
+    ESP_ERROR_CHECK(uart_driver_install(LINK_UART, RX_BUF_SIZE, 0, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_param_config(LINK_UART, &cfg));
+    ESP_ERROR_CHECK(uart_set_pin(LINK_UART, LINK_TX_PIN, LINK_RX_PIN,
+                                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    gpio_set_pull_mode(LINK_RX_PIN, GPIO_PULLUP_ONLY);
+}
+
+static bool read_line(char *buf, size_t len, int timeout_ms)
+{
+    size_t n = 0;
+    TickType_t start = xTaskGetTickCount();
+
+    while ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(timeout_ms)) {
+        uint8_t c;
+        if (uart_read_bytes(LINK_UART, &c, 1, pdMS_TO_TICKS(10)) == 1) {
+            if (c == '\r') continue;
+            if (c == '\n') { buf[n] = '\0'; return true; }
+            if (n < len - 1) buf[n++] = (char)c;
+        }
+    }
+    buf[n] = '\0';
+    return false;
+}
+
+static bool send_cmd(const char *cmd)
+{
+    char tx[16], expected[16], rx[32];
+    int  tx_len = snprintf(tx, sizeof tx, "%s\n", cmd);
+    snprintf(expected, sizeof expected, "ACK %s", cmd);
+
+    for (int attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+        uart_flush_input(LINK_UART);
+        uart_write_bytes(LINK_UART, tx, tx_len);
+        ESP_LOGI(TAG, "TX -> %s (спроба %d)", cmd, attempt);
+
+        if (read_line(rx, sizeof rx, ACK_TIMEOUT_MS) && strcmp(rx, expected) == 0) {
+            ESP_LOGI(TAG, "RX <- %s", rx);
+            return true;
+        }
+        ESP_LOGW(TAG, "NO ACK (отримано: '%s')", rx);
+    }
+    ESP_LOGE(TAG, "STM32 не відповідає після %d спроб", MAX_RETRIES);
+    return false;
+}
+
+extern "C" void app_main(void)
+{
+    link_init();
+
+    gpio_config_t btn = {};
+    btn.pin_bit_mask = 1ULL << BTN_PIN;
+    btn.mode         = GPIO_MODE_INPUT;
+    btn.pull_up_en   = GPIO_PULLUP_ENABLE;
+    btn.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    btn.intr_type    = GPIO_INTR_DISABLE;
+    ESP_ERROR_CHECK(gpio_config(&btn));
+
+    bool led_on = false;
+    ESP_LOGI(TAG, "Старт. UART1 %d 8N1, TX=%d RX=%d, кнопка GPIO%d",
+             LINK_BAUD, LINK_TX_PIN, LINK_RX_PIN, BTN_PIN);
+
+    gpio_config_t led_conf = {};
+    led_conf.pin_bit_mask = (1ULL << ESP_LED_PIN);
+    led_conf.mode = GPIO_MODE_OUTPUT;
+    ESP_ERROR_CHECK(gpio_config(&led_conf));
 
     while (1) {
-        handle_encoder();
-        handle_button();
-        vTaskDelay(pdMS_TO_TICKS(MAIN_LOOP_PERIOD_MS));
+        poll_incoming();
+
+        if (gpio_get_level(BTN_PIN) == 0) {            
+            vTaskDelay(pdMS_TO_TICKS(20));            
+            if (gpio_get_level(BTN_PIN) == 0) {
+                led_on = !led_on;
+                if (!send_cmd(led_on ? "ON" : "OFF")) {
+                    led_on = !led_on;                  
+                }
+                while (gpio_get_level(BTN_PIN) == 0) { 
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                }
+            }
+        }
+        
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
