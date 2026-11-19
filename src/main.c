@@ -1,96 +1,111 @@
-#include <stdio.h>
-#include "nvs_flash.h"
-#include "esp_log.h"
-#include "esp_bt.h"
-#include "esp_bt_main.h"
-#include "esp_gap_ble_api.h"
+#include <stdio.h>                  // printf(), snprintf()
+#include <string.h>                 // memcmp()
 #include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
+#include "freertos/task.h"         // vTaskDelay()
+#include "freertos/event_groups.h" // Прапорець «MQTT з'єднано»
+#include "driver/gpio.h"           // Світлодіод
+#include "mqtt_client.h"           // MQTT-клієнт ESP-IDF
+#include "nvs_flash.h"
+#include "wifi_connect.h"          // Наша готова функція Wi-Fi
 
-static const char *TAG = "BLE_SCAN";
+// 1. Визначаємо адресу брокера та Topic.
+#define BROKER "mqtt://broker.emqx.io:1883"
+#define TOPIC_PREFIX "emb15/lesson01"
+#define TOPIC_DATA   TOPIC_PREFIX "/telemetry"
+#define TOPIC_CMD    TOPIC_PREFIX "/cmd"
+#define LED_PIN GPIO_NUM_2
 
-// Налаштування сканування
-static esp_ble_scan_params_t scan_params = {
-    .scan_type = BLE_SCAN_TYPE_ACTIVE,
-    .own_addr_type = BLE_ADDR_TYPE_PUBLIC,
-    .scan_filter_policy = BLE_SCAN_FILTER_ALLOW_ALL,
-    .scan_interval = 0x50,
-    .scan_window = 0x30,
-    .scan_duplicate = BLE_SCAN_DUPLICATE_ENABLE
-};
+static esp_mqtt_client_handle_t mqtt; // Посилання на MQTT-клієнт.
+static EventGroupHandle_t flags;      // Біт BIT0 = MQTT підключений.
 
-//Callback для подій Bluetooth
-static void gap_callback(esp_gap_ble_cb_event_t event,
-                         esp_ble_gap_cb_param_t *param)
+// 2. Цю функцію викликає бібліотека, коли відбувається MQTT-подія.
+static void mqtt_handler(void *arg, esp_event_base_t base,
+                         int32_t id, void *data)
 {
-    if (event == ESP_GAP_BLE_SCAN_PARAM_SET_COMPLETE_EVT) {
-        if (param->scan_param_cmpl.status == ESP_BT_STATUS_SUCCESS) {
-            ESP_LOGI(TAG, "Scanning for 10 seconds...");
-            ESP_ERROR_CHECK(esp_ble_gap_start_scanning(10));
-        }
-    }
+    esp_mqtt_event_handle_t event = data; // Дані поточної події.
 
-    if (event == ESP_GAP_BLE_SCAN_RESULT_EVT) {
+    switch (id) {
+        case MQTT_EVENT_CONNECTED:
+            xEventGroupSetBits(flags, BIT0);   // З'єднання активне.
+            // Підписуємось на команди щоразу після підключення.
+            esp_mqtt_client_subscribe(mqtt, TOPIC_CMD, 0); // QoS 0
 
-        if (param->scan_rst.search_evt == ESP_GAP_SEARCH_INQ_CMPL_EVT) {
-            ESP_LOGI(TAG, "Scan completed");
-            return;
-        }
+            esp_mqtt_client_publish(mqtt,TOPIC_PREFIX "/status","online",0, 1, 1);
+            
+            printf("MQTT connected\n");
+            break;
 
-        if (param->scan_rst.search_evt != ESP_GAP_SEARCH_INQ_RES_EVT) {
-            return;
-        }
+        case MQTT_EVENT_DISCONNECTED:
+            xEventGroupClearBits(flags, BIT0); // З'єднання втрачено.
+            printf("MQTT disconnected\n");
+            break;
 
-        // Отримуємо назву пристрою з Advertising
-        uint8_t name_len = 0;
-        uint8_t *name = esp_ble_resolve_adv_data_by_type(
-            param->scan_rst.ble_adv,
-            param->scan_rst.adv_data_len +
-                param->scan_rst.scan_rsp_len,
-            ESP_BLE_AD_TYPE_NAME_CMPL,
-            &name_len
-        );
+        case MQTT_EVENT_DATA:
+            // MQTT передає байти; data не завжди закінчується '\0'.
+            // Тут очікуємо тільки короткі команди ON і OFF.
+            if (event->data_len == 2 && memcmp(event->data, "ON", 2) == 0) {
+                gpio_set_level(LED_PIN, 1);
+                printf("LED ON\n");
+            }
+            else if (event->data_len == 3 &&
+                     memcmp(event->data, "OFF", 3) == 0) {
+                gpio_set_level(LED_PIN, 0);
+                printf("LED OFF\n");
+            }
+            break;
 
-        if (!name) {
-            name = esp_ble_resolve_adv_data_by_type(
-                param->scan_rst.ble_adv,
-                param->scan_rst.adv_data_len +
-                    param->scan_rst.scan_rsp_len,
-                ESP_BLE_AD_TYPE_NAME_SHORT,
-                &name_len
-            );
-        }
-
-        ESP_LOGI(TAG,
-            ESP_BD_ADDR_STR " | RSSI: %d dBm | Name: %.*s",
-            ESP_BD_ADDR_HEX(param->scan_rst.bda),
-            param->scan_rst.rssi,
-            name ? name_len : 0,
-            name ? (char *)name : ""
-        );
+        default:
+            break; // Інші події поки пропускаємо.
     }
 }
 
+// 3. Точка входу: ініціалізація, а потім публікація раз на 3 с.
 void app_main(void)
 {
-    vTaskDelay(pdMS_TO_TICKS(3000));  // даємо монітору підключитися
-    // Ініціалізація NVS
-    ESP_ERROR_CHECK(nvs_flash_init());
+    ESP_ERROR_CHECK(nvs_flash_init()); // NVS потрібна Wi-Fi.
+    flags = xEventGroupCreate();
 
-    // Ініціалізація Bluetooth Controller
-    esp_bt_controller_config_t bt_cfg =
-        BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+    gpio_reset_pin(LED_PIN);
+    // Вхід + вихід: так gpio_get_level() може читати рівень на LED_PIN.
+    gpio_set_direction(LED_PIN, GPIO_MODE_INPUT_OUTPUT);
+    gpio_set_level(LED_PIN, 0);
 
-    ESP_ERROR_CHECK(esp_bt_controller_init(&bt_cfg));
-    ESP_ERROR_CHECK(esp_bt_controller_enable(ESP_BT_MODE_BLE));
+    wifi_connect(); // Готова функція: підключається й чекає отримання IP.
 
-    // Ініціалізація Bluedroid
-    ESP_ERROR_CHECK(esp_bluedroid_init());
-    ESP_ERROR_CHECK(esp_bluedroid_enable());
+    // Налаштування MQTT-клієнта. Без TLS — тільки лабораторна робота.
+    esp_mqtt_client_config_t config = {
+        .broker.address.uri = BROKER,
 
-    // Реєструємо callback
-    ESP_ERROR_CHECK(esp_ble_gap_register_callback(gap_callback));
+        
+    .session.last_will.topic = TOPIC_PREFIX "/status",
+    .session.last_will.msg = "offline",
+    .session.last_will.qos = 1,
+    .session.last_will.retain = 1,
 
-    // Починаємо налаштування сканування
-    ESP_ERROR_CHECK(esp_ble_gap_set_scan_params(&scan_params));
+    // Keep Alive: 15 секунд
+    .session.keepalive = 15
+    };
+    mqtt = esp_mqtt_client_init(&config); // Створити клієнта.
+    esp_mqtt_client_register_event(mqtt, ESP_EVENT_ANY_ID,
+                                   mqtt_handler, NULL); // Призначити callback.
+    esp_mqtt_client_start(mqtt);          // Почати MQTT-підключення.
+    printf("Topic prefix: %s\n", TOPIC_PREFIX);
+
+    unsigned counter = 0;
+    char message[64];
+
+    while (1) {
+        if (xEventGroupGetBits(flags) & BIT0) { // MQTT працює?
+            // Пакуємо лічильник і стан LED у JSON.
+            snprintf(message, sizeof(message),
+                     "{\"counter\":%u,\"led\":%s}", ++counter,
+                     gpio_get_level(LED_PIN) ? "true" : "false");
+
+            // PUBLISH(client, topic, data, length, qos, retain).
+            esp_mqtt_client_publish(mqtt, TOPIC_DATA, message, 0, 0, 0);
+          
+            printf("Published: %s\n", message);
+        }
+        vTaskDelay(pdMS_TO_TICKS(3000)); // Пауза 3 секунди.
+    }
 }
