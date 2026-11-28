@@ -1,17 +1,3 @@
-/*
- * main.c — вузол відображення (ESP32-S3, ESP-IDF, чистий C).
- *
- *   SPI2 slave (CS=10, SCLK=12, MOSI=11, MISO=13) <- STM32: кадр 32 Б з часом і даними BME280
- *   I2C0 master (SDA=8, SCL=9)                    -> SSD1306 0x3C: вивід на екран
- *   UART1 (TX=17, RX=18)                         <-> STM32: текстові команди / відповіді
- *   Консоль (USB, Serial Monitor)                 -> команди, які пересилаються на STM32
- *
- * Задачі FreeRTOS:
- *   spi_task      — приймає кадри, перевіряє magic/CRC, кладе в чергу (xQueueOverwrite)
- *   display_task  — бере останній кадр і перемальовує екран
- *   uart_rx_task  — читає відповіді STM32, показує їх у статус-рядку
- *   console_task  — читає рядки з консолі і шле їх на STM32
- */
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +22,6 @@
 
 static const char *TAG = "node";
 
-/* ---------- піни ---------- */
 #define PIN_I2C_SDA   8
 #define PIN_I2C_SCL   9
 #define OLED_ADDR     0x3C
@@ -48,16 +33,15 @@ static const char *TAG = "node";
 #define PIN_SPI_MISO  13
 
 #define LINK_UART     UART_NUM_1
-#define PIN_UART_TX   17   /* -> STM32 PA10 (RX) */
-#define PIN_UART_RX   18   /* <- STM32 PA9  (TX) */
+#define PIN_UART_TX   17
+#define PIN_UART_RX   18
 #define LINK_BAUD     115200
 
-#define LINK_TIMEOUT_MS 3000   /* якщо кадрів немає довше — "NO SPI LINK" */
+#define LINK_TIMEOUT_MS 3000
 
-/* ---------- спільний стан ---------- */
-static QueueHandle_t     s_frame_q;      /* довжина 1 — завжди останній кадр */
+static QueueHandle_t     s_frame_q;
 static SemaphoreHandle_t s_status_mtx;
-static char              s_status[22] = "wait STM32...";   /* 21 символ = ширина екрана */
+static char              s_status[22] = "wait STM32...";
 static volatile uint32_t s_frames_ok, s_frames_bad;
 
 static void set_status(const char *msg)
@@ -76,7 +60,6 @@ static void get_status(char *out, size_t n)
     xSemaphoreGive(s_status_mtx);
 }
 
-/* ================= SPI slave ================= */
 static void spi_task(void *arg)
 {
     spi_bus_config_t bus = {
@@ -87,19 +70,18 @@ static void spi_task(void *arg)
         .quadhd_io_num = -1,
     };
     spi_slave_interface_config_t slv = {
-        .mode         = 0,            /* CPOL=0, CPHA=0 — як у STM32 */
+        .mode         = 0,
         .spics_io_num = PIN_SPI_CS,
         .queue_size   = 1,
         .flags        = 0,
     };
-    /* Підтяжки, щоб не ловити "фантомні" транзакції, коли STM32 не підключений */
+
     gpio_set_pull_mode(PIN_SPI_MOSI, GPIO_PULLUP_ONLY);
     gpio_set_pull_mode(PIN_SPI_SCLK, GPIO_PULLUP_ONLY);
     gpio_set_pull_mode(PIN_SPI_CS,   GPIO_PULLUP_ONLY);
 
     ESP_ERROR_CHECK(spi_slave_initialize(LINK_SPI, &bus, &slv, SPI_DMA_CH_AUTO));
 
-    /* Буфери для DMA мають бути в DMA-доступній пам'яті і вирівняні на 4 */
     uint8_t *rx = heap_caps_calloc(1, LINK_FRAME_SIZE, MALLOC_CAP_DMA);
     uint8_t *tx = heap_caps_calloc(1, LINK_FRAME_SIZE, MALLOC_CAP_DMA);
     assert(rx && tx);
@@ -109,11 +91,11 @@ static void spi_task(void *arg)
     for (;;) {
         memset(rx, 0, LINK_FRAME_SIZE);
         spi_slave_transaction_t t = {
-            .length    = LINK_FRAME_SIZE * 8,   /* у бітах */
+            .length    = LINK_FRAME_SIZE * 8,
             .rx_buffer = rx,
-            .tx_buffer = tx,                    /* ACK попереднього кадру піде по MISO */
+            .tx_buffer = tx,
         };
-        /* Блокується, доки master (STM32) не опустить CS і не відклокає кадр */
+        
         if (spi_slave_transmit(LINK_SPI, &t, portMAX_DELAY) != ESP_OK) continue;
 
         if (t.trans_len != LINK_FRAME_SIZE * 8) {
@@ -141,7 +123,6 @@ static void spi_task(void *arg)
     }
 }
 
-/* ================= UART: відповіді від STM32 ================= */
 static void uart_rx_task(void *arg)
 {
     char line[64];
@@ -166,7 +147,6 @@ static void uart_rx_task(void *arg)
     }
 }
 
-/* ================= Консоль -> UART ================= */
 static void console_task(void *arg)
 {
     char line[64];
@@ -177,7 +157,7 @@ static void console_task(void *arg)
 
     for (;;) {
         char c;
-        /* stdin консолі неблокуючий: read() повертає <= 0, якщо даних немає */
+        
         if (read(STDIN_FILENO, &c, 1) == 1) {
             if (c == '\n' || c == '\r') {
                 if (len) {
@@ -196,7 +176,6 @@ static void console_task(void *arg)
     }
 }
 
-/* ================= Дисплей ================= */
 static void display_task(void *arg)
 {
     ssd1306_t *oled = arg;
@@ -220,10 +199,9 @@ static void display_task(void *arg)
             ssd1306_text(oled, 10, 8, "NO SPI", 2);
             ssd1306_text(oled, 34, 26, "LINK", 2);
         } else {
-            /* Рядок 0: час великим шрифтом */
             if (f.flags & LINK_FLAG_RTC_OK) {
                 snprintf(buf, sizeof buf, "%02u:%02u:%02u", f.hour, f.min, f.sec);
-                ssd1306_text(oled, 16, 0, buf, 2);   /* 8 симв * 12 px = 96 px, по центру */
+                ssd1306_text(oled, 16, 0, buf, 2);
                 snprintf(buf, sizeof buf, "%s %02u.%02u.20%02u",
                          DOW[f.dow <= 7 ? f.dow : 0], f.day, f.month, f.year);
                 ssd1306_text(oled, 22, 17, buf, 1);
@@ -231,7 +209,6 @@ static void display_task(void *arg)
                 ssd1306_text(oled, 10, 4, "RTC ERROR", 2);
             }
 
-            /* T / H / P */
             if (f.flags & LINK_FLAG_BME_OK) {
                 int t  = f.temp_x100;
                 int ta = abs(t);
@@ -254,7 +231,6 @@ static void display_task(void *arg)
             }
         }
 
-        /* Діагностика SPI + останній рядок з UART */
         snprintf(buf, sizeof buf, "SPI ok:%u err:%u", (unsigned)s_frames_ok, (unsigned)s_frames_bad);
         ssd1306_text(oled, 0, 47, buf, 1);
         get_status(buf, 22);
@@ -266,13 +242,11 @@ static void display_task(void *arg)
     }
 }
 
-/* ================= app_main ================= */
 void app_main(void)
 {
     s_frame_q    = xQueueCreate(1, sizeof(link_frame_t));
     s_status_mtx = xSemaphoreCreateMutex();
 
-    /* UART1 до STM32 */
     uart_config_t uc = {
         .baud_rate  = LINK_BAUD,
         .data_bits  = UART_DATA_8_BITS,
@@ -286,14 +260,13 @@ void app_main(void)
     ESP_ERROR_CHECK(uart_set_pin(LINK_UART, PIN_UART_TX, PIN_UART_RX,
                                  UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
 
-    /* I2C0 + OLED */
     i2c_master_bus_config_t bc = {
         .i2c_port          = I2C_NUM_0,
         .sda_io_num        = PIN_I2C_SDA,
         .scl_io_num        = PIN_I2C_SCL,
         .clk_source        = I2C_CLK_SRC_DEFAULT,
         .glitch_ignore_cnt = 7,
-        .flags.enable_internal_pullup = true,   /* на модулі зазвичай є свої 4.7k — це запас */
+        .flags.enable_internal_pullup = true,
     };
     i2c_master_bus_handle_t i2c_bus;
     ESP_ERROR_CHECK(i2c_new_master_bus(&bc, &i2c_bus));
@@ -306,6 +279,5 @@ void app_main(void)
     xTaskCreate(display_task, "display", 4096, &oled, 4, NULL);
     xTaskCreate(console_task, "console", 3072, NULL,  3, NULL);
 
-    /* Пінгуємо STM32 на старті — перевірка UART-лінку */
     uart_write_bytes(LINK_UART, "PING\n", 5);
 }
